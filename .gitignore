@@ -2,3 +2,6 @@
 .venv/
 __pycache__/
 *.gpx
+
+# Claude Code per-machine permission rules — never commit (can hold approved command text)
+.claude/settings.local.json
