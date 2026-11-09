@@ -112,6 +112,12 @@ class Bridge:
         self.last_keepalive: float = 0.0
         self.deployment_started: float | None = None
         self.last_fix_time: float | None = None
+        # Battery log: % at deployment start, then every battery_log_seconds,
+        # then at the end, with the burn rate in %/h since the start.
+        self.battery_log_seconds = int(os.environ.get("BATTERY_LOG_SECONDS", "900"))
+        self.battery_start: tuple[float, int] | None = None  # (time, pct)
+        self.last_battery_log: float = 0.0
+        self.tracker = None
         self.stop = asyncio.Event()
 
     async def resolve_tracker(self, client: Tractive):
@@ -134,6 +140,39 @@ class Bridge:
     def call_sign(self, device_id: str) -> str:
         return f"{self.group}-{device_id}"
 
+    async def _log_battery(self, label: str) -> None:
+        """Log collar battery %, and %/h burn since the deployment started.
+
+        Lines look like:
+          BATTERY START 54K9-Storm-261108: 92%
+          BATTERY 54K9-Storm-261108: 85% — 7 pts in 0.75h = 9.3%/h
+          BATTERY END 54K9-Storm-261108: 71% — 21 pts in 2.10h = 10.0%/h
+        """
+        if self.tracker is None:
+            return
+        try:
+            pct = (await self.tracker.hw_info()).get("battery_level")
+        except Exception:
+            LOG.warning("BATTERY %s: could not read collar battery", label)
+            return
+        if pct is None:
+            return
+        now = time.time()
+        self.last_battery_log = now
+        track = self.call_sign(self.device_id or "?")
+        tag = f"BATTERY {label} " if label else "BATTERY "
+        if label == "START" or self.battery_start is None:
+            self.battery_start = (now, int(pct))
+            LOG.info("%s%s: %s%%", tag, track, pct)
+            return
+        t0, p0 = self.battery_start
+        hours = (now - t0) / 3600
+        used = p0 - int(pct)
+        rate = f"{used / hours:.1f}%/h" if hours >= 0.05 else "n/a (too soon)"
+        LOG.info("%s%s: %s%% — %s pts in %.2fh = %s", tag, track, pct, used, hours, rate)
+        if label == "END":
+            self.battery_start = None
+
     # ---- worker -----------------------------------------------------------
 
     async def run(self) -> None:
@@ -154,6 +193,7 @@ class Bridge:
     async def _session(self) -> None:
         async with Tractive(self.email, self.password) as client:
             tracker = await self.resolve_tracker(client)
+            self.tracker = tracker
             await self._adopt_running_deployment(tracker)
             keepalive = asyncio.create_task(self._keepalive(tracker))
             try:
@@ -188,6 +228,8 @@ class Bridge:
             self.device_id = self.dated_device_id()
             LOG.info("Adopted a deployment already in progress (fix %.0fs old) "
                      "— call sign %s", age, self.call_sign(self.device_id))
+            # Start time is unknown after a restart, so the rate counts from here.
+            await self._log_battery("START")
 
     async def _handle_event(self, event: dict, http: aiohttp.ClientSession) -> None:
         if event.get("message") != "tracker_status":
@@ -205,6 +247,7 @@ class Bridge:
                     self.device_id = self.dated_device_id()
                     LOG.info("DEPLOYMENT ON — LIVE tracking active, call sign %s",
                              self.call_sign(self.device_id))
+                    asyncio.create_task(self._log_battery("START"))
                 elif not self.live_active:
                     offline = time.time() - (self.lost_since or time.time())
                     LOG.info("LIVE RE-ARMED after %.0fs offline — same track %s",
@@ -229,6 +272,7 @@ class Bridge:
                 else:
                     LOG.info("DEPLOYMENT OFF — operator stop, feed silent "
                              "(track %s is done)", self.call_sign(self.device_id or "?"))
+                    await self._log_battery("END")
                     self.intent_on = False
                     self.live_active = False
                     self.lost_since = None
@@ -275,6 +319,9 @@ class Bridge:
                 await asyncio.sleep(min(self.rearm_seconds, self.keepalive_seconds))
                 if not self.intent_on:
                     continue
+                if (self.battery_log_seconds
+                        and time.time() - self.last_battery_log >= self.battery_log_seconds):
+                    await self._log_battery("")
                 if not self.live_active:
                     offline = time.time() - (self.lost_since or time.time())
                     if offline > self.rearm_max_seconds:
@@ -282,6 +329,7 @@ class Bridge:
                             "Giving up re-arming %s after %.0f min offline — "
                             "deployment considered over",
                             self.call_sign(self.device_id or "?"), offline / 60)
+                        await self._log_battery("END")
                         self.intent_on = False
                         self.lost_since = None
                         self.device_id = None
