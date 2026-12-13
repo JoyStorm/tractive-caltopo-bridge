@@ -52,7 +52,7 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiotractive import Tractive
-from aiotractive.exceptions import TractiveError
+from aiotractive.exceptions import TractiveError, UnauthorizedError
 
 try:
     from dotenv import load_dotenv
@@ -495,8 +495,22 @@ async def main() -> None:
         return
     if args.on or args.off or args.status or args.once:
         mode = "on" if args.on else "off" if args.off else "status" if args.status else "once"
-        await bridge.command(mode)
-        return
+        # Tractive throttles logins after a day of keeper polls: the token reply then has
+        # no user_id and aiotractive raises TractiveError(KeyError). Back off and retry
+        # instead of failing the command (friction ^mmwic78sz, 2026-11-16).
+        for attempt, wait in enumerate((0, 20, 60, 120)):
+            if wait:
+                LOG.warning("Tractive login failed; retrying in %ss (%d/3)", wait, attempt)
+                await asyncio.sleep(wait)
+            try:
+                await bridge.command(mode)
+                return
+            except UnauthorizedError:
+                raise  # bad password: never hammer the login
+            except TractiveError as err:
+                last = err
+        sys.exit(f"Tractive login still failing after 4 tries ({last!r}) — likely "
+                 "rate-limited; try again in ~15 min.")
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
