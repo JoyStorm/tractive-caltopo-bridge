@@ -16,9 +16,14 @@ taken in BRIDGE_TZ (default America/Los_Angeles).
 
 The worker holds Tractive's real-time event channel open, so the switch
 takes effect within seconds, and positions arrive pushed (no polling).
-While the bridge believes a deployment is on it re-issues the LIVE command
-before Tractive's ~300s timeout expires, so LIVE stays on until someone
-turns it off (app or --off) — a deployment never times out mid-search. Set
+Tractive switches LIVE off 3600s after it was last armed or refreshed. While
+a deployment is on the bridge re-sends LIVE-on every KEEPALIVE_SECONDS, which
+resets that timer; if Tractive rejects the worker's token (401/403 — it
+happens hours after boot once newer logins on the account supersede it) the
+bridge logs in again and retries. Should the timer still run out, a LIVE-off
+arriving at the 60-min mark is treated as a timeout, not an operator stop,
+and LIVE is re-armed on the same track. So LIVE stays on until someone turns
+it off (app or --off) — a deployment never times out mid-search. Set
 MAX_LIVE_SECONDS to add a hard battery-protection cap (0 = none, the
 default; the collar battery itself is the natural limit).
 
@@ -80,6 +85,17 @@ TRACK_SUFFIXES = {
 # tell a deliberate LIVE-off from one caused by losing cell.
 LIVE_FIX_AGE_SECONDS = 20
 
+# Tractive turns LIVE off this long after it was last armed or refreshed
+# (the command response reports it as "timeout"; 3600 on every reply seen).
+# Proven 2026-11-13: LIVE went off exactly 3600s after the last keepalive that
+# Tractive accepted.
+DEFAULT_LIVE_TIMEOUT_SECONDS = 3600
+# A LIVE-off this close to (or past) the expected expiry is a timeout.
+TIMEOUT_TOLERANCE_SECONDS = 120
+# Never log in again more often than this when Tractive rejects the token
+# (Tractive throttles logins; a fresh token then lasts for hours).
+RELOGIN_MIN_SECONDS = 300
+
 
 def require_env(name: str) -> str:
     value = os.environ.get(name, "").strip()
@@ -112,6 +128,14 @@ class Bridge:
         self.last_keepalive: float = 0.0
         self.deployment_started: float | None = None
         self.last_fix_time: float | None = None
+        # Tractive's LIVE timer: when it was last armed/refreshed (as Tractive
+        # confirmed it), the timeout it reports, and the expiry implied by its
+        # own "remaining" field. Used to tell a 60-min timeout from a stop.
+        self.live_timeout = DEFAULT_LIVE_TIMEOUT_SECONDS
+        self.live_refreshed_at: float | None = None
+        self.live_remaining_expiry: float | None = None
+        self.live_started_at = None
+        self.last_relogin: float = 0.0
         # Battery log: % at deployment start, then every battery_log_seconds,
         # then at the end, with the burn rate in %/h since the start.
         self.battery_log_seconds = int(os.environ.get("BATTERY_LOG_SECONDS", "900"))
@@ -173,6 +197,92 @@ class Bridge:
         if label == "END":
             self.battery_start = None
 
+    # ---- Tractive LIVE timer --------------------------------------------------
+
+    def _note_live_state(self, live: dict, refreshed: bool = False) -> None:
+        """Record what Tractive says about its LIVE timer.
+
+        `refreshed` = Tractive just confirmed LIVE was armed or re-armed (an
+        accepted on-command, or an off->on transition). A new started_at also
+        counts. Plain status repeats do not, so they can't hide a timeout.
+        """
+        now = time.time()
+        timeout = live.get("timeout")
+        if isinstance(timeout, (int, float)) and timeout > 0:
+            self.live_timeout = timeout
+        started = live.get("started_at")
+        if started and started != self.live_started_at:
+            self.live_started_at = started
+            refreshed = True
+        if refreshed:
+            self.live_refreshed_at = now
+        remaining = live.get("remaining")
+        if live.get("active") and isinstance(remaining, (int, float)) and remaining > 0:
+            self.live_remaining_expiry = now + remaining
+
+    def _reset_live_timer(self) -> None:
+        self.live_refreshed_at = None
+        self.live_remaining_expiry = None
+        self.live_started_at = None
+
+    def _expected_expiry(self) -> float | None:
+        """Latest time Tractive's LIVE timer could plausibly run out."""
+        candidates = []
+        if self.live_refreshed_at is not None:
+            candidates.append(self.live_refreshed_at + self.live_timeout)
+        if self.live_remaining_expiry is not None:
+            candidates.append(self.live_remaining_expiry)
+        return max(candidates) if candidates else None
+
+    def _looks_like_timeout(self) -> bool:
+        expiry = self._expected_expiry()
+        return expiry is not None and time.time() >= expiry - TIMEOUT_TOLERANCE_SECONDS
+
+    def _relogin(self, tracker) -> bool:
+        """Drop the cached Tractive token so the next request logs in again.
+
+        Tractive starts answering the worker's commands with 403 a few hours
+        after boot once newer logins on the same account (battery watch, CLI
+        runs) supersede its token — seen on every deployment since 2026-11-13.
+        aiotractive never refreshes a rejected token by itself.
+        """
+        now = time.time()
+        if now - self.last_relogin < RELOGIN_MIN_SECONDS:
+            return False
+        self.last_relogin = now
+        api = getattr(tracker, "_api", None)
+        if api is None:
+            return False
+        api._user_credentials = None
+        api._auth_headers = None
+        LOG.warning("Tractive rejected the worker's token (401/403) — logging in again")
+        return True
+
+    async def _live_command(self, tracker, active: bool) -> dict:
+        """Send LIVE on/off; on a rejected token, log in again and retry once."""
+        try:
+            state = await tracker.set_live_tracking_active(active)
+        except UnauthorizedError:
+            if not self._relogin(tracker):
+                raise
+            state = await tracker.set_live_tracking_active(active)
+        state = state if isinstance(state, dict) else {}
+        if active and (state.get("active") or state.get("pending")):
+            self._note_live_state(state, refreshed=True)
+        return state
+
+    async def _rearm_after_timeout(self) -> None:
+        track = self.call_sign(self.device_id or "?")
+        if self.tracker is None:
+            return
+        try:
+            await self._live_command(self.tracker, True)
+            LOG.warning("LIVE TIMEOUT at %.0f min — re-armed, same track %s",
+                        self.live_timeout / 60, track)
+        except TractiveError as err:
+            LOG.warning("LIVE TIMEOUT re-arm failed (%r) — retrying every %ss, "
+                        "same track %s", err, self.rearm_seconds, track)
+
     # ---- worker -----------------------------------------------------------
 
     async def run(self) -> None:
@@ -226,6 +336,8 @@ class Bridge:
             self.live_active = True
             self.deployment_started = time.time()
             self.device_id = self.dated_device_id()
+            # Arm time unknown; the first keepalive (within a minute) refreshes it.
+            self.live_refreshed_at = time.time()
             LOG.info("Adopted a deployment already in progress (fix %.0fs old) "
                      "— call sign %s", age, self.call_sign(self.device_id))
             # Start time is unknown after a restart, so the rate counts from here.
@@ -241,6 +353,9 @@ class Bridge:
         if live is not None:
             on = bool(live.get("active") or live.get("pending"))
             if on:
+                # An off->on transition means Tractive (re)started its timer.
+                self._note_live_state(
+                    live, refreshed=not (self.intent_on and self.live_active))
                 if not self.intent_on:
                     self.intent_on = True
                     self.deployment_started = time.time()
@@ -269,6 +384,19 @@ class Bridge:
                         "armed, re-arming every %ss for up to %.0f min",
                         self.call_sign(self.device_id or "?"), self.rearm_seconds,
                         self.rearm_max_seconds / 60)
+                elif self._looks_like_timeout():
+                    # Tractive's 3600s LIVE timer ran out (the keepalive could
+                    # not refresh it). The collar is reachable, so this looks
+                    # like a stop — but it lands on the 60-min mark, so it's
+                    # a timeout: keep the deployment and re-arm right away.
+                    since = time.time() - (self.live_refreshed_at or time.time())
+                    self.live_active = False
+                    self.lost_since = time.time()
+                    LOG.warning(
+                        "LIVE TIMEOUT — Tractive switched LIVE off %.0f min after it was "
+                        "last armed/refreshed; re-arming now, same track %s",
+                        since / 60, self.call_sign(self.device_id or "?"))
+                    asyncio.create_task(self._rearm_after_timeout())
                 else:
                     LOG.info("DEPLOYMENT OFF — operator stop, feed silent "
                              "(track %s is done)", self.call_sign(self.device_id or "?"))
@@ -278,6 +406,7 @@ class Bridge:
                     self.lost_since = None
                     self.deployment_started = None
                     self.device_id = None
+                    self._reset_live_timer()
 
         position = event.get("position")
         # Post whatever arrives while a deployment is armed: during a re-arm the
@@ -333,13 +462,13 @@ class Bridge:
                         self.intent_on = False
                         self.lost_since = None
                         self.device_id = None
+                        self._reset_live_timer()
                         continue
                     try:
-                        await tracker.set_live_tracking_active(True)
+                        await self._live_command(tracker, True)
                         LOG.info("Re-arm sent (%.0fs offline)", offline)
-                    except TractiveError:
-                        LOG.info("Re-arm failed — collar still unreachable "
-                                 "(%.0fs offline)", offline)
+                    except TractiveError as err:
+                        LOG.info("Re-arm failed — %r (%.0fs offline)", err, offline)
                     continue
                 if time.time() - self.last_keepalive < self.keepalive_seconds:
                     continue
@@ -351,13 +480,16 @@ class Bridge:
                         self.max_live_seconds // 3600,
                     )
                     try:
-                        await tracker.set_live_tracking_active(False)
+                        await self._live_command(tracker, False)
                     except TractiveError:
                         LOG.exception("Failed to turn LIVE off at cap")
                     continue
                 try:
-                    await tracker.set_live_tracking_active(True)
-                    LOG.debug("LIVE keepalive sent")
+                    state = await self._live_command(tracker, True)
+                    # INFO on purpose: this line is the proof the 60-min timer
+                    # is being reset (Tractive's own "remaining" each time).
+                    LOG.info("LIVE keepalive OK — Tractive timer remaining %ss",
+                             state.get("remaining", "?"))
                 except TractiveError:
                     LOG.exception("LIVE keepalive failed")
         except asyncio.CancelledError:
@@ -421,6 +553,41 @@ class Bridge:
               f"{first.strftime('%H:%M')}–{last.strftime('%H:%M %Z')} on {day.date()}")
         print(path)
 
+    async def _confirm_off(self, tracker) -> None:
+        """Make --off win even if the worker reads it as a 60-min timeout.
+
+        A stop that lands within TIMEOUT_TOLERANCE_SECONDS of Tractive's LIVE
+        expiry (only possible when the worker's keepalive has been failing)
+        looks like a timeout to the worker, which re-arms. Watch for LIVE
+        coming back and send off once more: right after a re-arm the timer is
+        fresh, so the worker reads the second off as an operator stop.
+        OFF_CONFIRM_SECONDS=0 skips the check.
+        """
+        window = int(os.environ.get("OFF_CONFIRM_SECONDS", "60"))
+        if window <= 0:
+            return
+        sent_at = time.time()
+        resent = False
+        print(f"Confirming LIVE stays off (~{window}s)…", flush=True)
+        while time.time() - sent_at < window:
+            await asyncio.sleep(15)
+            # The last pre-off LIVE fix is still young for ~20s; ignore it.
+            if time.time() - sent_at < 30:
+                continue
+            try:
+                fix_time = (await tracker.pos_report()).get("time")
+            except TractiveError:
+                continue
+            if fix_time and fix_time > sent_at and time.time() - fix_time <= LIVE_FIX_AGE_SECONDS:
+                if resent:
+                    print("WARNING: LIVE is back on after two off commands — "
+                          "check the worker logs and turn LIVE off in the app.")
+                    return
+                LOG.warning("LIVE came back after --off (worker read it as a "
+                            "timeout) — sending off again")
+                await tracker.set_live_tracking_active(False)
+                sent_at, resent = time.time(), True
+
     async def command(self, mode: str) -> None:
         async with Tractive(self.email, self.password) as client:
             tracker = await self.resolve_tracker(client)
@@ -434,6 +601,7 @@ class Bridge:
             elif mode == "off":
                 state = await tracker.set_live_tracking_active(False)
                 LOG.info("LIVE tracking OFF requested: %s", state)
+                await self._confirm_off(tracker)
                 print("Deployment ended — feed is silent. The track finalizes "
                       "to a plain line on subscribed maps within ~24h.")
             elif mode == "status":

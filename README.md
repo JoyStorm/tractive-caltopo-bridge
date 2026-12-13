@@ -23,11 +23,33 @@ tracking is the on/off switch:
 This means the handler's existing muscle memory — opening Tractive on a
 callout — is the control surface. No extra app, no dashboard, works at 3am.
 
-The bridge re-asserts LIVE during a deployment (Tractive times it out
-otherwise), so **a deployment never times out mid-search** — LIVE stays on
-until someone turns it off in the app or runs `--off`. If you'd rather have a
-hard auto-stop as battery protection, set `MAX_LIVE_SECONDS` (e.g. `28800`
-for 8h; `0` = no cap, the default).
+The bridge re-asserts LIVE during a deployment, so **a deployment never times
+out mid-search** — LIVE stays on until someone turns it off in the app or runs
+`--off`. If you'd rather have a hard auto-stop as battery protection, set
+`MAX_LIVE_SECONDS` (e.g. `28800` for 8h; `0` = no cap, the default).
+
+**The 60-minute LIVE timeout.** Tractive switches LIVE off 3600 s after it was
+last armed or refreshed (the command reply reports `timeout: 3600`). A LIVE-on
+sent while LIVE is already active resets that timer (`started_at` stays the
+same), so the worker re-sends it every `KEEPALIVE_SECONDS` (240) and logs
+`LIVE keepalive OK — Tractive timer remaining …s`. Two things make sure it
+keeps working:
+
+- **Rejected token → log in again.** Some hours after the worker logs in,
+  Tractive starts answering its commands with `403 Forbidden`, once newer
+  logins on the same account have replaced its token. Before this fix every
+  keepalive failed this way and LIVE died at exactly 60 min. The worker now
+  drops the token, logs in again (at most every 5 min) and retries.
+- **Timeout ≠ operator stop.** If LIVE still goes off while the collar is
+  plainly reachable, and it happens within 2 min of the expected expiry (last
+  confirmed arm/refresh + timeout), the worker treats it as a timeout: it logs
+  `LIVE TIMEOUT … re-armed, same track` and re-arms at once on the same call
+  sign. Any other LIVE-off with a fresh fix is still an operator stop. `--off`
+  always wins: after sending off it watches for ~60 s
+  (`OFF_CONFIRM_SECONDS`, 0 = skip), and if the worker re-armed (a stop that
+  happened to land on the 60-min mark) it sends off again, which the worker then
+  reads as a stop. An app stop in that same 2-min window gets re-armed once;
+  stop it again.
 
 **Losing cell does not end a deployment.** Out of coverage, Tractive reports
 LIVE as off — indistinguishable from an operator switching it off. The bridge
@@ -101,7 +123,7 @@ cp .env.example .env    # fill in credentials + call sign
 .venv/bin/python bridge.py            # the relay worker (deploy this)
 .venv/bin/python bridge.py --status   # LIVE state + last fix
 .venv/bin/python bridge.py --on       # start a deployment
-.venv/bin/python bridge.py --off      # end a deployment
+.venv/bin/python bridge.py --off      # end a deployment (confirms ~60s)
 .venv/bin/python bridge.py --once     # post one fix (test the CalTopo side)
 .venv/bin/python bridge.py --export yesterday   # a day's track as GPX
 ```
